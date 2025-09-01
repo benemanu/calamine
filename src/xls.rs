@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cmp::min;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
@@ -18,7 +18,9 @@ use crate::formats::{
 };
 #[cfg(feature = "picture")]
 use crate::utils::read_usize;
-use crate::utils::{push_column, read_f64, read_i16, read_i32, read_u16, read_u32};
+use crate::utils::{
+    push_column, read_f64, read_i16, read_i32, read_u16, read_u32, replace_cell_refs,
+};
 use crate::vba::VbaProject;
 use crate::{
     Cell, CellErrorType, Data, Dimensions, HeaderRow, Metadata, Range, Reader, Sheet, SheetType,
@@ -442,6 +444,7 @@ impl<RS: Read + Seek> Xls<RS> {
             let mut formulas = Vec::new();
             let mut fmla_pos = (0, 0);
             let mut merge_cells = Vec::new();
+            let mut shared_formulas: HashMap<(u32, u32), String> = HashMap::new();
             for record in records {
                 let r = record?;
                 match r.typ {
@@ -468,36 +471,70 @@ impl<RS: Read + Seek> Xls<RS> {
                     0x000A => break,                                        // 10: EOF,
                     0x0006 => {
                         // 6: Formula
-                        if r.data.len() < 20 {
+                        if r.data.len() < 22 {
                             return Err(XlsError::Len {
-                                expected: 20,
+                                expected: 22,
                                 found: r.data.len(),
                                 typ: "Formula",
                             });
                         }
-                        let row = read_u16(r.data);
-                        let col = read_u16(&r.data[2..]);
-                        fmla_pos = (row as u32, col as u32);
+                        let row = read_u16(r.data) as u32;
+                        let col = read_u16(&r.data[2..]) as u32;
+                        fmla_pos = (row, col);
                         if let Some(val) = parse_formula_value(&r.data[6..14])? {
-                            // If the value is a string
-                            // it will appear in 0x0207 record coming next
+                            // If the value is a string it will appear in 0x0207 record coming next
                             cells.push(Cell::new(fmla_pos, val));
                         }
-                        let fmla = parse_formula(
-                            &r.data[20..],
-                            &fmla_sheet_names,
-                            &defined_names,
-                            &xtis,
-                            &encoding,
-                        )
-                        .unwrap_or_else(|e| {
-                            debug!("{e}");
-                            format!(
-                                "Unrecognised formula \
-                                 for cell ({row}, {col}): {e:?}"
+                        let cce = read_u16(&r.data[20..]) as usize;
+                        let rgce_len = cce.min(r.data.len().saturating_sub(22));
+                        let rgce = &r.data[22..22 + rgce_len];
+                        if cce >= 5 && rgce.get(0) == Some(&0x01) {
+                            let ra = read_u16(&rgce[1..3]) as u32;
+                            let ca = read_u16(&rgce[3..5]) as u32;
+                            if let Some(base) = shared_formulas.get(&(ra, ca)) {
+                                let off = (row as i64 - ra as i64, col as i64 - ca as i64);
+                                let fmla = replace_cell_refs(base, off);
+                                formulas.push(Cell::new(fmla_pos, fmla));
+                            }
+                        } else {
+                            let fmla = parse_formula(
+                                &r.data[20..20 + 2 + rgce_len],
+                                &fmla_sheet_names,
+                                &defined_names,
+                                &xtis,
+                                &encoding,
                             )
-                        });
-                        formulas.push(Cell::new(fmla_pos, fmla));
+                            .unwrap_or_else(|e| {
+                                debug!("{e}");
+                                format!("Unrecognised formula for cell ({row}, {col}): {e:?}")
+                            });
+                            shared_formulas.insert((row, col), fmla.clone());
+                            formulas.push(Cell::new(fmla_pos, fmla));
+                        }
+                    }
+                    0x04BC => {
+                        // ShrFmla
+                        if r.data.len() >= 8 {
+                            let rw = read_u16(&r.data[0..2]) as u32;
+                            let _rw_last = read_u16(&r.data[2..4]);
+                            let cl = r.data[4] as u32;
+                            let cce = read_u16(&r.data[6..8]) as usize;
+                            if r.data.len() >= 8 + cce {
+                                let fmla = parse_formula(
+                                    &r.data[6..8 + cce],
+                                    &fmla_sheet_names,
+                                    &defined_names,
+                                    &xtis,
+                                    &encoding,
+                                )
+                                .unwrap_or_else(|e| {
+                                    debug!("{e}");
+                                    String::new()
+                                });
+                                shared_formulas.insert((rw, cl), fmla.clone());
+                                formulas.push(Cell::new((rw, cl), fmla));
+                            }
+                        }
                     }
                     _ => (),
                 }

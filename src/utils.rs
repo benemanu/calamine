@@ -72,6 +72,96 @@ pub fn push_column(mut col: u32, buf: &mut String) {
     }
 }
 
+/// Offset all cell references in `s` by `offset`.
+///
+/// This is a best-effort helper that shifts A1-style references while leaving
+/// anything it does not understand untouched.
+pub fn replace_cell_refs(s: &str, offset: (i64, i64)) -> String {
+    let mut res = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c == '"' {
+            res.push(c);
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                res.push(ch);
+                i += 1;
+                if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '$' || c.is_ascii_alphabetic() {
+            let mut j = i;
+            let mut abs_col = false;
+            if bytes[j] as char == '$' {
+                abs_col = true;
+                j += 1;
+            }
+            let col_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j == col_start {
+                res.push(c);
+                i += 1;
+                continue;
+            }
+            let col_end = j;
+            let mut abs_row = false;
+            if j < bytes.len() && bytes[j] as char == '$' {
+                abs_row = true;
+                j += 1;
+            }
+            let row_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            if j == row_start {
+                res.push_str(&s[i..j]);
+                i = j;
+                continue;
+            }
+
+            let mut col = 0u32;
+            for ch in s[col_start..col_end].chars() {
+                col = col * 26 + (ch as u8 - b'A' + 1) as u32;
+            }
+            col = col.saturating_sub(1);
+            let row: u32 = s[row_start..j].parse().unwrap_or(1) - 1;
+
+            let new_col = if abs_col {
+                col
+            } else {
+                (col as i64 + offset.1).max(0) as u32
+            };
+            let new_row = if abs_row {
+                row
+            } else {
+                (row as i64 + offset.0).max(0) as u32
+            };
+
+            if abs_col {
+                res.push('$');
+            }
+            push_column(new_col, &mut res);
+            if abs_row {
+                res.push('$');
+            }
+            res.push_str(&(new_row + 1).to_string());
+            i = j;
+            continue;
+        }
+        res.push(c);
+        i += 1;
+    }
+    res
+}
+
 pub const FTAB_LEN: usize = 485;
 
 /* [MS-XLS] 2.5.198.17 */
