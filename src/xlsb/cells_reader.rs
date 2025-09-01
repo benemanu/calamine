@@ -2,12 +2,13 @@
 //
 // Copyright 2016-2025, Johann Tuffe.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek};
 
 use crate::{
     datatype::DataRef,
     formats::{format_excel_f64_ref, CellFormat},
-    utils::{read_f64, read_i32, read_u32, read_usize},
+    utils::{read_f64, read_i32, read_u16, read_u32, read_usize, replace_cell_refs},
     Cell, CellErrorType, Dimensions, XlsbError,
 };
 
@@ -28,6 +29,7 @@ where
     is_1904: bool,
     dimensions: Dimensions,
     buf: Vec<u8>,
+    shared_formulas: HashMap<(u32, u32), String>,
 }
 
 impl<'a, RS> XlsbCellsReader<'a, RS>
@@ -77,6 +79,7 @@ where
             typ: 0,
             row: 0,
             buf,
+            shared_formulas: HashMap::new(),
         })
     }
 
@@ -162,33 +165,81 @@ where
     }
 
     pub fn next_formula(&mut self) -> Result<Option<Cell<String>>, XlsbError> {
-        let value = loop {
+        let (value, col) = loop {
             self.typ = self.iter.read_type()?;
             let _ = self.iter.fill_buffer(&mut self.buf)?;
-
+            let col = read_u32(&self.buf);
             let value = match self.typ {
-                // 0x0001 => continue, // Data::Empty, // BrtCellBlank
                 0x0008 => {
                     // BrtFmlaString
                     let cch = read_u32(&self.buf[8..]) as usize;
                     let formula = &self.buf[14 + cch * 2..];
                     let cce = read_u32(formula) as usize;
                     let rgce = &formula[4..4 + cce];
-                    parse_formula(rgce, self.extern_sheets, self.metadata_names)?
+                    if cce >= 5 && rgce.get(0) == Some(&0x01) {
+                        let ra = read_u16(&rgce[1..3]) as u32;
+                        let ca = read_u16(&rgce[3..5]) as u32;
+                        if let Some(base) = self.shared_formulas.get(&(ra, ca)) {
+                            let off = (self.row as i64 - ra as i64, col as i64 - ca as i64);
+                            replace_cell_refs(base, off)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let f = parse_formula(rgce, self.extern_sheets, self.metadata_names)?;
+                        self.shared_formulas.insert((self.row, col), f.clone());
+                        f
+                    }
                 }
                 0x0009 => {
                     // BrtFmlaNum
                     let formula = &self.buf[18..];
                     let cce = read_u32(formula) as usize;
                     let rgce = &formula[4..4 + cce];
-                    parse_formula(rgce, self.extern_sheets, self.metadata_names)?
+                    if cce >= 5 && rgce.get(0) == Some(&0x01) {
+                        let ra = read_u16(&rgce[1..3]) as u32;
+                        let ca = read_u16(&rgce[3..5]) as u32;
+                        if let Some(base) = self.shared_formulas.get(&(ra, ca)) {
+                            let off = (self.row as i64 - ra as i64, col as i64 - ca as i64);
+                            replace_cell_refs(base, off)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let f = parse_formula(rgce, self.extern_sheets, self.metadata_names)?;
+                        self.shared_formulas.insert((self.row, col), f.clone());
+                        f
+                    }
                 }
                 0x000A | 0x000B => {
                     // BrtFmlaBool | BrtFmlaError
                     let formula = &self.buf[11..];
                     let cce = read_u32(formula) as usize;
                     let rgce = &formula[4..4 + cce];
-                    parse_formula(rgce, self.extern_sheets, self.metadata_names)?
+                    if cce >= 5 && rgce.get(0) == Some(&0x01) {
+                        let ra = read_u16(&rgce[1..3]) as u32;
+                        let ca = read_u16(&rgce[3..5]) as u32;
+                        if let Some(base) = self.shared_formulas.get(&(ra, ca)) {
+                            let off = (self.row as i64 - ra as i64, col as i64 - ca as i64);
+                            replace_cell_refs(base, off)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let f = parse_formula(rgce, self.extern_sheets, self.metadata_names)?;
+                        self.shared_formulas.insert((self.row, col), f.clone());
+                        f
+                    }
+                }
+                0x00A4 => {
+                    // BrtShrFmla (best effort)
+                    let row = read_u32(&self.buf[0..4]);
+                    let colf = read_u32(&self.buf[4..8]);
+                    let cce = read_u32(&self.buf[8..12]) as usize;
+                    let rgce = &self.buf[12..12 + cce];
+                    let f = parse_formula(rgce, self.extern_sheets, self.metadata_names)?;
+                    self.shared_formulas.insert((row, colf), f.clone());
+                    break (f, colf);
                 }
                 0x0000 => {
                     // BrtRowHdr
@@ -199,11 +250,10 @@ where
                     continue;
                 }
                 0x0092 => return Ok(None), // BrtEndSheetData
-                _ => continue, // anything else, ignore and try next, without changing idx
+                _ => continue,             // anything else, ignore and try next
             };
-            break value;
+            break (value, col);
         };
-        let col = read_u32(&self.buf);
         Ok(Some(Cell::new((self.row, col), value)))
     }
 }
